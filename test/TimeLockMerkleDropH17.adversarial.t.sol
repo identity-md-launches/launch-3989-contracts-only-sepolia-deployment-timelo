@@ -83,9 +83,10 @@ contract TimeLockMerkleDropH17AdversarialTest is DropFixture {
 
     // ───────────────────────────── proofs ─────────────────────────────
 
-    /// @dev Every size of tree, including one leaf (whose proof is empty) and unbalanced ones.
+    /// @dev Every size of tree a claim can come from, balanced or not. A one-leaf tree is not among them:
+    /// its only proof is empty, and the drop refuses every empty proof by design.
     function testFuzz_claim_worksForAnyTreeShape(uint256 size, uint256 seed, uint256 index) public {
-        size = bound(size, 1, 70);
+        size = bound(size, 2, 70);
         uint256 position = bound(seed, 0, size - 1);
         bytes32[] memory tree = new bytes32[](size);
         for (uint256 i; i < size; ++i) {
@@ -257,10 +258,11 @@ contract TimeLockMerkleDropH17AdversarialTest is DropFixture {
         assertEq(address(prod).balance, 0);
     }
 
-    /// @dev Naming the vault itself by mistake costs nothing.
+    /// @dev Naming the vault itself by mistake is refused and costs nothing: the next sweep takes it all.
     function test_sweep_toTheVaultItselfLosesNothing() public {
         vm.deal(address(prod), 2 ether);
         vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH17.SelfRecipient.selector);
         vm.prank(OWNER);
         prod.sweepAfterExpiry(payable(address(prod)));
         assertEq(address(prod).balance, 2 ether);

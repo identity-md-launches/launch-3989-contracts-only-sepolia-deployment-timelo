@@ -124,15 +124,16 @@ contract HostileDropHandler is Test {
         if (caller != OWNER) expected = TimeLockMerkleDropH17.NotOwner.selector;
         else if (clock < EXPIRES_AT) expected = TimeLockMerkleDropH17.NotYetExpired.selector;
         else if (to == address(0)) expected = TimeLockMerkleDropH17.ZeroRecipient.selector;
+        else if (to == address(drop)) expected = TimeLockMerkleDropH17.SelfRecipient.selector;
         else if (held == 0) expected = TimeLockMerkleDropH17.NothingToSweep.selector;
         else if (which == 1) expected = TimeLockMerkleDropH17.SweepFailed.selector;
 
         vm.prank(caller);
         try drop.sweepAfterExpiry(payable(to)) {
             if (expected != bytes4(0)) _violation("sweep succeeded where it had to revert");
-            uint256 stays = which == 2 ? held / 2 : which == 4 ? held : 0;
+            uint256 stays = which == 2 ? held / 2 : 0;
             if (address(drop).balance != stays) _violation("sweep left the wrong amount");
-            if (which != 4 && to.balance != recipientHad + held - stays) _violation("recipient got the wrong amount");
+            if (to.balance != recipientHad + held - stays) _violation("recipient got the wrong amount");
             ++sweepsMade;
         } catch (bytes memory reason) {
             _expectReason(expected, reason, "sweep reverted for the wrong reason");

@@ -112,16 +112,16 @@ contract TimeLockMerkleDropH17HostileInvariantTest is DropFixture {
         handler.sweep(0, stranger, 0); // not the owner
         handler.sweep(1, stranger, 5); // zero address
         handler.sweep(1, stranger, 1); // refuses
-        assertEq(handler.sweepsMade(), 0);
-        assertEq(handler.sweepsRefused(), 4);
         handler.sweep(1, stranger, 4); // the vault itself
+        assertEq(handler.sweepsMade(), 0);
+        assertEq(handler.sweepsRefused(), 5);
         handler.sweep(1, stranger, 2); // sends half back: 108 -> 54 stay
         assertEq(address(drop).balance, 54);
         handler.sweep(1, stranger, 3); // the owner, re-entering
         assertEq(Reenterer(payable(OWNER)).calls(), 1);
         handler.sweep(1, stranger, 0); // nothing left
-        assertEq(handler.sweepsMade(), 3);
-        assertEq(handler.sweepsRefused(), 5);
+        assertEq(handler.sweepsMade(), 2);
+        assertEq(handler.sweepsRefused(), 6);
         assertEq(handler.ethSwept(), 108);
         assertEq(handler.violations(), 0, handler.lastViolation());
     }
