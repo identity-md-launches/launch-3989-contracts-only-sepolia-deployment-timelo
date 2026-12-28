@@ -497,7 +497,7 @@ contract TimeLockMerkleDropH17Test is DropFixture {
         bytes32[] memory proof,
         uint256 timestamp
     ) public {
-        vm.assume(!MerkleTreeLib.verify(proof, drop.MERKLE_ROOT(), leaf));
+        vm.assume(proof.length == 0 || !MerkleTreeLib.verify(proof, drop.MERKLE_ROOT(), leaf));
         vm.warp(bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1));
         vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         drop.claim(index, leaf, proof);
@@ -559,62 +559,227 @@ contract TimeLockMerkleDropH17Test is DropFixture {
         assertEq(drop.totalSupply(), 0);
     }
 
-    // ───────────────── claim: properties of the interface the brief fixes (see README) ─────────────────
+    // ───────────────────────────── claim: the empty proof ─────────────────────────────
 
-    /// @dev The brief's claim takes the index and the leaf separately and checks only the leaf against
-    /// the root, so the contract cannot tie a leaf to one index. This test pins that documented fact.
-    function test_documented_oneLeafCanBeRecordedUnderSeveralIndices() public {
+    /// @dev `verifyLeaf` is MerkleProof.verify as the brief states, so the root verifies with an empty
+    /// proof. `claim` must refuse that input: the root is public, so it proves nothing about the caller.
+    function test_claim_rootWithEmptyProofVerifiesAsAViewButCannotBeClaimed() public {
+        bytes32[] memory empty = new bytes32[](0);
+        assertTrue(prod.verifyLeaf(PRODUCTION_ROOT, empty));
+        assertTrue(drop.verifyLeaf(drop.MERKLE_ROOT(), empty));
+        assertFalse(prod.verifyLeaf(bytes32(0), empty));
+        assertFalse(prod.verifyLeaf(keccak256("anything else"), empty));
+
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vm.prank(alice);
+        prod.claim(0, PRODUCTION_ROOT, empty);
+
+        bytes32 testRoot = drop.MERKLE_ROOT();
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vm.prank(alice);
+        drop.claim(0, testRoot, empty);
+
+        assertFalse(prod.isClaimed(0));
+        assertFalse(drop.isClaimed(0));
+        assertEq(prod.claimedBitmapWord(0), 0);
+        assertEq(drop.claimedBitmapWord(0), 0);
+    }
+
+    /// @dev An account that holds no leaf cannot occupy indices with public constants, so the holders
+    /// of real leaves still claim them afterwards.
+    function test_claim_outsiderCannotSquatIndicesWithTheRoot() public {
+        bytes32[] memory empty = new bytes32[](0);
+        bytes32 testRoot = drop.MERKLE_ROOT();
+        address outsider = makeAddr("outsider");
+        vm.warp(UNLOCK_AT);
+
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+            vm.prank(outsider);
+            drop.claim(i, testRoot, empty);
+            vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+            vm.prank(outsider);
+            prod.claim(i, PRODUCTION_ROOT, empty);
+        }
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            _claimAs(alice, i, i);
+            (address claimant, bytes32 leaf,) = drop.claimRecord(i);
+            assertEq(claimant, alice);
+            assertEq(leaf, leaves[i]);
+        }
+    }
+
+    function testFuzz_claim_emptyProofAlwaysReverts(uint256 index, bytes32 leaf, uint256 timestamp, bool useRoot)
+        public
+    {
+        bytes32[] memory empty = new bytes32[](0);
+        vm.warp(bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1));
+
+        // Read the root first: expectRevert applies to the very next call.
+        bytes32 offeredToTestDrop = useRoot ? drop.MERKLE_ROOT() : leaf;
+        bytes32 offeredToProduction = useRoot ? PRODUCTION_ROOT : leaf;
+
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(index, offeredToTestDrop, empty);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        prod.claim(index, offeredToProduction, empty);
+
+        assertFalse(drop.isClaimed(index));
+        assertFalse(prod.isClaimed(index));
+    }
+
+    /// @dev The empty-proof refusal is an InvalidProof, so it keeps the documented order: the clock and
+    /// an already claimed index are reported first.
+    function test_claim_emptyProofErrorPrecedence() public {
+        bytes32[] memory empty = new bytes32[](0);
+        bytes32 testRoot = drop.MERKLE_ROOT();
+
+        vm.warp(UNLOCK_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
+        drop.claim(4, testRoot, empty);
+
+        vm.warp(UNLOCK_AT);
+        _claimAs(alice, 4, 4);
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        drop.claim(4, testRoot, empty);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(5, testRoot, empty);
+
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
+        drop.claim(5, testRoot, empty);
+    }
+
+    // ───────── claim: what the brief's interface leaves open (README, "What the contract does not check") ─────────
+    // These tests do not assert that the behaviour is wanted. They pin, on the shipped bytecode, exactly
+    // what the README tells the operator to handle off chain, so that the text cannot drift from the code.
+
+    /// @dev `index` is a slot number: the contract cannot tell which index a leaf was issued for.
+    function test_documented_indexIsOnlyASlotNumber() public {
         vm.warp(UNLOCK_AT);
         _claimAs(alice, 100, 0);
         _claimAs(bob, 101, 0);
-        (address first,,) = drop.claimRecord(100);
-        (address second,,) = drop.claimRecord(101);
+        _claimAs(bob, type(uint256).max, 0);
+        (address first, bytes32 leafA,) = drop.claimRecord(100);
+        (address second, bytes32 leafB,) = drop.claimRecord(101);
         assertEq(first, alice);
         assertEq(second, bob);
+        assertEq(leafA, leaves[0]);
+        assertEq(leafB, leaves[0]);
     }
 
-    /// @dev MerkleProof.verify with an empty proof accepts the root itself as a leaf. On the contract
-    /// as shipped this is the one claim a test can make against the production root.
-    function test_documented_rootWithEmptyProofVerifies() public view {
-        assertTrue(prod.verifyLeaf(PRODUCTION_ROOT, new bytes32[](0)));
-        assertFalse(prod.verifyLeaf(bytes32(0), new bytes32[](0)));
-        assertFalse(prod.verifyLeaf(keccak256("anything else"), new bytes32[](0)));
+    /// @dev A proof discloses the neighbour's leaf: proof[0] of leaf 0 is leaf 1, and leaf 1's proof is
+    /// leaf 0 followed by the rest. Whoever is given one proof can present the neighbour's leaf.
+    function test_documented_aProofDisclosesTheSiblingLeaf() public {
+        bytes32[] memory aliceProof = _proof(0);
+        assertEq(aliceProof[0], leaves[1]);
+
+        bytes32[] memory forged = new bytes32[](aliceProof.length);
+        forged[0] = leaves[0];
+        for (uint256 i = 1; i < aliceProof.length; ++i) {
+            forged[i] = aliceProof[i];
+        }
+        assertTrue(drop.verifyLeaf(leaves[1], forged));
+
+        vm.warp(UNLOCK_AT);
+        vm.prank(alice);
+        drop.claim(1, leaves[1], forged);
+        (address claimant,,) = drop.claimRecord(1);
+        assertEq(claimant, alice);
+    }
+
+    /// @dev Leaves are raw 32-byte values, so an inner node of the tree verifies as a "leaf" with the
+    /// shorter proof. Only the root, which needs the empty proof, is refused on chain.
+    function test_documented_anInnerNodeVerifiesAsALeaf() public {
+        bytes32[] memory proof = _proof(0);
+        bytes32 inner = MerkleTreeLib.hashPair(leaves[0], proof[0]);
+        bytes32[] memory shorter = new bytes32[](proof.length - 1);
+        for (uint256 i; i < shorter.length; ++i) {
+            shorter[i] = proof[i + 1];
+        }
+        assertGt(shorter.length, 0);
+
+        vm.warp(UNLOCK_AT);
+        vm.prank(bob);
+        drop.claim(50, inner, shorter);
+        (address claimant, bytes32 leaf,) = drop.claimRecord(50);
+        assertEq(claimant, bob);
+        assertEq(leaf, inner);
+    }
+
+    /// @dev A pending claim can be copied and sent first: the copier is recorded at that index for good.
+    /// What the rightful holder keeps is the ability to record the same leaf under any free index, as
+    /// themselves. That is why the README's acceptance rule goes by leaf and claimant, never by index,
+    /// and why the contract does not burn a leaf on first use.
+    function test_documented_aSquattedIndexDoesNotLockTheLeafOut() public {
+        address copier = makeAddr("copier");
+        bytes32[] memory proof = _proof(2);
+        vm.warp(UNLOCK_AT);
+
+        vm.prank(copier);
+        drop.claim(2, leaves[2], proof);
+
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vm.prank(alice);
+        drop.claim(2, leaves[2], proof);
+
+        uint256 freeIndex = uint256(keccak256("any free slot"));
+        vm.expectEmit(true, true, true, true, address(drop));
+        emit DropClaimed(17, freeIndex, alice, leaves[2], uint64(UNLOCK_AT));
+        vm.prank(alice);
+        drop.claim(freeIndex, leaves[2], proof);
+
+        (address squatter,,) = drop.claimRecord(2);
+        (address holder, bytes32 leaf,) = drop.claimRecord(freeIndex);
+        assertEq(squatter, copier);
+        assertEq(holder, alice);
+        assertEq(leaf, leaves[2]);
     }
 
     // ───────────────────────────── the contract as shipped ─────────────────────────────
 
+    /// @dev The leaves behind the production root are the requester's, so no test can make a claim
+    /// succeed on the unmodified contract. Its time lock is shown by which gate answers: the clock
+    /// outside the window, the proof check inside it. Successful claims at both ends of the window are
+    /// shown on the same bytecode with the test root (`test_claim_succeedsExactlyAtUnlock` and
+    /// `test_claim_succeedsOneSecondBeforeExpiry`).
     function test_production_timeLockBoundaries() public {
         bytes32[] memory empty = new bytes32[](0);
+        bytes32[] memory proof = _proof(0);
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
         prod.claim(0, PRODUCTION_ROOT, empty);
+        vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
+        prod.claim(0, leaves[0], proof);
 
         vm.warp(UNLOCK_AT);
-        vm.expectEmit(true, true, true, true, address(prod));
-        emit DropClaimed(17, 0, alice, PRODUCTION_ROOT, uint64(UNLOCK_AT));
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         vm.prank(alice);
         prod.claim(0, PRODUCTION_ROOT, empty);
-
-        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
-        vm.prank(bob);
-        prod.claim(0, PRODUCTION_ROOT, empty);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vm.prank(alice);
+        prod.claim(0, leaves[0], proof);
 
         vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         vm.prank(bob);
         prod.claim(1, PRODUCTION_ROOT, empty);
-        (address claimant, bytes32 leaf, uint64 claimedAt) = prod.claimRecord(1);
-        assertEq(claimant, bob);
-        assertEq(leaf, PRODUCTION_ROOT);
-        assertEq(claimedAt, EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vm.prank(bob);
+        prod.claim(1, leaves[0], proof);
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
         prod.claim(2, PRODUCTION_ROOT, empty);
+        vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
+        prod.claim(2, leaves[0], proof);
 
-        assertTrue(prod.isClaimed(0));
-        assertTrue(prod.isClaimed(1));
+        assertFalse(prod.isClaimed(0));
+        assertFalse(prod.isClaimed(1));
         assertFalse(prod.isClaimed(2));
+        assertEq(prod.claimedBitmapWord(0), 0);
     }
 
     function testFuzz_production_rejectsLeavesItsRootDoesNotCover(
@@ -623,7 +788,7 @@ contract TimeLockMerkleDropH17Test is DropFixture {
         bytes32[] memory proof,
         uint256 timestamp
     ) public {
-        vm.assume(!MerkleTreeLib.verify(proof, PRODUCTION_ROOT, leaf));
+        vm.assume(proof.length == 0 || !MerkleTreeLib.verify(proof, PRODUCTION_ROOT, leaf));
         vm.warp(bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1));
         vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         prod.claim(index, leaf, proof);
@@ -720,6 +885,38 @@ contract TimeLockMerkleDropH17Test is DropFixture {
         vm.prank(OWNER);
         prod.sweepAfterExpiry(payable(address(0)));
         assertEq(address(prod).balance, 1 ether);
+    }
+
+    /// @dev Sweeping to the drop itself would land in its own receive(), report a sweep and move nothing.
+    function test_sweep_revertsWhenRecipientIsTheDropItself() public {
+        vm.deal(address(prod), 1 ether);
+        vm.warp(EXPIRES_AT);
+
+        vm.recordLogs();
+        vm.expectRevert(TimeLockMerkleDropH17.SelfRecipient.selector);
+        vm.prank(OWNER);
+        prod.sweepAfterExpiry(payable(address(prod)));
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(address(prod).balance, 1 ether);
+
+        // Also refused with nothing to sweep: the recipient is checked before the balance.
+        vm.prank(OWNER);
+        prod.sweepAfterExpiry(payable(recipient));
+        vm.expectRevert(TimeLockMerkleDropH17.SelfRecipient.selector);
+        vm.prank(OWNER);
+        prod.sweepAfterExpiry(payable(address(prod)));
+        assertEq(recipient.balance, 1 ether);
+        assertEq(address(prod).balance, 0);
+    }
+
+    function testFuzz_sweep_neverReportsASweepThatMovedNothing(uint96 amount, uint256 timestamp) public {
+        timestamp = bound(timestamp, EXPIRES_AT, type(uint256).max);
+        vm.deal(address(prod), amount);
+        vm.warp(timestamp);
+        vm.expectRevert(TimeLockMerkleDropH17.SelfRecipient.selector);
+        vm.prank(OWNER);
+        prod.sweepAfterExpiry(payable(address(prod)));
+        assertEq(address(prod).balance, amount);
     }
 
     function test_sweep_revertsWhenEmptyAndWorksAgainAfterRefill() public {

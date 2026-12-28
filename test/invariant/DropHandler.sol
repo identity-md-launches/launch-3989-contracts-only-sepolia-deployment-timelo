@@ -22,6 +22,13 @@ contract DropHandler is Test {
     /// @dev Indices are drawn from a small range so that duplicates and shared bitmap words happen.
     uint256 public constant INDEX_RANGE = 768;
 
+    /// @dev What a claim offers as its leaf.
+    uint8 internal constant GENUINE = 0; // a leaf of the tree with its proof
+    uint8 internal constant CORRUPT = 1; // a value that is not in the tree
+    uint8 internal constant ROOT_EMPTY_PROOF = 2; // the public root with an empty proof
+    uint8 internal constant INNER_NODE = 3; // an inner node of the tree with the shorter proof
+    uint8 internal constant LEAF_EMPTY_PROOF = 4; // a genuine leaf with its proof left out
+
     TimeLockMerkleDropH17 public immutable drop;
     bytes32[] internal leaves;
     address[3] internal recipients;
@@ -34,6 +41,9 @@ contract DropHandler is Test {
     uint256 public ethSwept;
     uint256 public claimsMade;
     uint256 public claimsRefused;
+    uint256 public rootClaimsRefused;
+    uint256 public innerNodeClaimsMade;
+    uint256 public selfSweepsRefused;
     uint256 public sweepsMade;
 
     uint256[] internal claimedIndices;
@@ -52,22 +62,40 @@ contract DropHandler is Test {
         _;
     }
 
-    function claim(uint256 elapsed, uint256 indexSeed, uint256 leafSeed, address who, bool reuse, bool corrupt)
+    function claim(uint256 elapsed, uint256 indexSeed, uint256 leafSeed, address who, bool reuse, uint8 mode)
         external
         tick(elapsed)
     {
+        mode = mode % 5;
         uint256 index = reuse && claimedIndices.length > 0
             ? claimedIndices[indexSeed % claimedIndices.length]
             : bound(indexSeed, 0, INDEX_RANGE - 1);
         uint256 position = bound(leafSeed, 0, leaves.length - 1);
         bytes32[] memory proof = MerkleTreeLib.proof(leaves, position);
-        bytes32 leaf = corrupt ? keccak256(abi.encode(leaves[position])) : leaves[position];
+        bytes32 leaf = leaves[position];
+        if (mode == CORRUPT) {
+            leaf = keccak256(abi.encode(leaf));
+        } else if (mode == ROOT_EMPTY_PROOF) {
+            leaf = drop.MERKLE_ROOT();
+            proof = new bytes32[](0);
+        } else if (mode == LEAF_EMPTY_PROOF) {
+            proof = new bytes32[](0);
+        } else if (mode == INNER_NODE) {
+            // The parent of the leaf and its sibling, proven by the rest of the path. Every leaf of the
+            // test tree sits at least two levels below the root, so the shorter proof is never empty.
+            leaf = MerkleTreeLib.hashPair(leaf, proof[0]);
+            bytes32[] memory shorter = new bytes32[](proof.length - 1);
+            for (uint256 i; i < shorter.length; ++i) {
+                shorter[i] = proof[i + 1];
+            }
+            proof = shorter;
+        }
 
         bytes4 expected;
         if (clock < UNLOCK_AT) expected = TimeLockMerkleDropH17.NotYetUnlocked.selector;
         else if (clock >= EXPIRES_AT) expected = TimeLockMerkleDropH17.DropExpired.selector;
         else if (ghosts[index].claimed) expected = TimeLockMerkleDropH17.AlreadyClaimed.selector;
-        else if (corrupt) expected = TimeLockMerkleDropH17.InvalidProof.selector;
+        else if (mode == CORRUPT || proof.length == 0) expected = TimeLockMerkleDropH17.InvalidProof.selector;
 
         vm.prank(who);
         try drop.claim(index, leaf, proof) {
@@ -75,11 +103,15 @@ contract DropHandler is Test {
             ghosts[index] = Ghost({claimed: true, claimant: who, leaf: leaf, claimedAt: uint64(clock)});
             claimedIndices.push(index);
             ++claimsMade;
+            if (mode == INNER_NODE) ++innerNodeClaimsMade;
         } catch (bytes memory reason) {
             if (expected == bytes4(0) || reason.length != 4 || bytes4(reason) != expected) {
                 _violation("claim reverted for the wrong reason");
             }
             ++claimsRefused;
+            if (mode == ROOT_EMPTY_PROOF && bytes4(reason) == TimeLockMerkleDropH17.InvalidProof.selector) {
+                ++rootClaimsRefused;
+            }
         }
     }
 
@@ -91,7 +123,9 @@ contract DropHandler is Test {
     }
 
     function sweep(uint256 elapsed, bool asOwner, address stranger, uint256 recipientSeed) external tick(elapsed) {
-        address payable to = payable(recipients[recipientSeed % recipients.length]);
+        // One draw in four names the drop itself as the recipient.
+        uint256 pick = recipientSeed % (recipients.length + 1);
+        address payable to = payable(pick == recipients.length ? address(drop) : recipients[pick]);
         address caller = asOwner ? OWNER : stranger;
         uint256 balance = address(drop).balance;
         uint256 before = to.balance;
@@ -99,6 +133,7 @@ contract DropHandler is Test {
         bytes4 expected;
         if (caller != OWNER) expected = TimeLockMerkleDropH17.NotOwner.selector;
         else if (clock < EXPIRES_AT) expected = TimeLockMerkleDropH17.NotYetExpired.selector;
+        else if (to == address(drop)) expected = TimeLockMerkleDropH17.SelfRecipient.selector;
         else if (balance == 0) expected = TimeLockMerkleDropH17.NothingToSweep.selector;
 
         vm.prank(caller);
@@ -113,6 +148,8 @@ contract DropHandler is Test {
             if (expected == bytes4(0) || reason.length != 4 || bytes4(reason) != expected) {
                 _violation("sweep reverted for the wrong reason");
             }
+            if (address(drop).balance != balance || to.balance != before) _violation("a refused sweep moved ETH");
+            if (expected == TimeLockMerkleDropH17.SelfRecipient.selector) ++selfSweepsRefused;
         }
     }
 

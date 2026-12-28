@@ -70,6 +70,15 @@ contract TimeLockMerkleDropH17InvariantTest is DropFixture {
         assertEq(drop.claimedBitmapWord(words), 0);
     }
 
+    /// @dev The root is never recorded as a claimed leaf, whoever offers it and whenever.
+    function invariant_theRootIsNeverAClaimedLeaf() public view {
+        uint256 count = handler.claimedCount();
+        for (uint256 i; i < count; ++i) {
+            (, bytes32 leaf,) = drop.claimRecord(handler.claimedIndexAt(i));
+            assertTrue(leaf != testRoot);
+        }
+    }
+
     /// @dev Nothing a caller does changes the parameters or creates supply.
     function invariant_parametersNeverChange() public view {
         assertEq(drop.totalSupply(), 0);
@@ -87,37 +96,56 @@ contract TimeLockMerkleDropH17InvariantTest is DropFixture {
 
         // Before the unlock: nothing is claimable, nothing can be swept.
         handler.fund(0, 1 ether);
-        handler.claim(0, 5, 0, stranger, false, false);
+        handler.claim(0, 5, 0, stranger, false, 0);
+        handler.claim(0, 5, 0, stranger, false, 2); // the root with an empty proof: the clock answers first
         handler.sweep(0, true, stranger, 0);
         assertEq(handler.claimsMade(), 0);
-        assertEq(handler.claimsRefused(), 1);
+        assertEq(handler.claimsRefused(), 2);
+        assertEq(handler.rootClaimsRefused(), 0);
 
         // Step into the window (each step moves the clock by at most 40 minutes).
         for (uint256 i; i < 5; ++i) {
             handler.fund(40 minutes, 0);
         }
         assertTrue(drop.isWindowOpen());
-        handler.claim(0, 5, 0, stranger, false, false);
-        handler.claim(0, 5, 1, stranger, false, false); // same index again
-        handler.claim(0, 6, 1, stranger, false, true); // corrupted leaf
-        handler.claim(0, 300, 2, address(this), false, false);
+        handler.claim(0, 8, 0, stranger, false, 2); // the root with an empty proof
+        handler.claim(0, 9, 4, stranger, false, 4); // a genuine leaf without its proof
+        assertEq(handler.rootClaimsRefused(), 1);
+        assertFalse(drop.isClaimed(8));
+        assertFalse(drop.isClaimed(9));
+        handler.claim(0, 5, 0, stranger, false, 0);
+        handler.claim(0, 5, 1, stranger, false, 0); // same index again
+        handler.claim(0, 5, 0, stranger, false, 2); // same index, root: the claimed index answers first
+        handler.claim(0, 6, 1, stranger, false, 1); // corrupted leaf
+        handler.claim(0, 300, 2, address(this), false, 0);
+        handler.claim(0, 301, 2, stranger, false, 3); // an inner node as the leaf (documented, see README)
         handler.sweep(0, true, stranger, 1);
+        handler.sweep(0, true, stranger, 3); // to the drop itself, before expiry
         handler.sweep(0, false, stranger, 1);
-        assertEq(handler.claimsMade(), 2);
-        assertEq(handler.claimsRefused(), 3);
+        assertEq(handler.claimsMade(), 3);
+        assertEq(handler.innerNodeClaimsMade(), 1);
+        assertEq(handler.claimsRefused(), 7);
+        assertEq(handler.rootClaimsRefused(), 1);
         assertEq(handler.sweepsMade(), 0);
+        assertEq(handler.selfSweepsRefused(), 0);
 
         // Step past expiry.
         for (uint256 i; i < 37; ++i) {
             handler.fund(40 minutes, 1);
         }
         assertFalse(drop.isWindowOpen());
-        handler.claim(0, 7, 3, stranger, false, false);
+        handler.claim(0, 7, 3, stranger, false, 0);
         handler.sweep(0, false, stranger, 2);
+        handler.sweep(0, false, stranger, 3); // a stranger, to the drop itself
+        handler.sweep(0, true, stranger, 3); // the owner, to the drop itself: refused, nothing moves
+        assertEq(handler.selfSweepsRefused(), 1);
+        assertEq(address(drop).balance, 1 ether + 37);
         handler.sweep(0, true, stranger, 2);
         handler.sweep(0, true, stranger, 2); // nothing left
-        assertEq(handler.claimsMade(), 2);
-        assertEq(handler.claimsRefused(), 4);
+        handler.sweep(0, true, stranger, 3); // to the drop itself with nothing left
+        assertEq(handler.selfSweepsRefused(), 2);
+        assertEq(handler.claimsMade(), 3);
+        assertEq(handler.claimsRefused(), 8);
         assertEq(handler.sweepsMade(), 1);
         assertEq(handler.ethSwept(), 1 ether + 37);
         assertEq(address(drop).balance, 0);

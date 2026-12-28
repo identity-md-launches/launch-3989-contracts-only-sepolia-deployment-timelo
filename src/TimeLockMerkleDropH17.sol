@@ -7,8 +7,8 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @title TimeLockMerkleDropH17
 /// @notice Hour 17 of 24 in the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf.
 /// A non-token, time-locked Merkle claim vault: inside a fixed 24-hour window, a caller who presents a
-/// leaf and a Merkle proof against the baked-in root records a claim for an index. Nothing is minted,
-/// nothing is transferred to claimants, and no fee is charged.
+/// leaf and a non-empty Merkle proof against the baked-in root records a claim for an index. Nothing is
+/// minted, nothing is transferred to claimants, and no fee is charged.
 /// @dev Not pausable, not upgradeable, no proxy, no constructor arguments, no constructor logic that
 /// reads the clock. The only privileged action is `sweepAfterExpiry`, which lets the fixed `OWNER`
 /// withdraw any native ETH the contract happens to hold once the window has closed.
@@ -60,7 +60,7 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     error DropExpired();
     /// @notice The index has already been claimed.
     error AlreadyClaimed();
-    /// @notice The leaf and proof do not verify against `MERKLE_ROOT`.
+    /// @notice The proof is empty, or the leaf and proof do not verify against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice The caller is not `OWNER`.
     error NotOwner();
@@ -68,6 +68,8 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     error NotYetExpired();
     /// @notice The sweep recipient is the zero address.
     error ZeroRecipient();
+    /// @notice The sweep recipient is this contract, so the sweep would move nothing.
+    error SelfRecipient();
     /// @notice The contract holds no native ETH to sweep.
     error NothingToSweep();
     /// @notice The recipient refused the swept ETH.
@@ -83,6 +85,10 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     /// @param index The claim slot to mark; each index can be claimed once.
     /// @param leaf The Merkle leaf being claimed.
     /// @param proof Sibling hashes from `leaf` up to `MERKLE_ROOT` (OpenZeppelin sorted-pair hashing).
+    /// Must not be empty: the only value an empty proof verifies is `MERKLE_ROOT` itself, which is public,
+    /// so accepting it would let an account that knows no leaf of the tree record claims.
+    /// @dev The contract does not know how the leaves were built, so it cannot tie `leaf` to `index` or to
+    /// the caller. `index` is the slot the claim is recorded under, nothing more. See the README.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
@@ -91,7 +97,7 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
         uint256 mask = uint256(1) << (index & 0xff);
         uint256 word = _claimedBitmap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
-        if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
+        if (proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         // casting to 'uint64' is safe because block.timestamp < EXPIRES_AT here, far below 2**64
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -103,11 +109,13 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     }
 
     /// @notice Sends the contract's whole native ETH balance to `to`. Owner only, and only once the
-    /// claim window has closed (`block.timestamp >= EXPIRES_AT`).
+    /// claim window has closed (`block.timestamp >= EXPIRES_AT`). `to` cannot be the zero address or this
+    /// contract.
     function sweepAfterExpiry(address payable to) external nonReentrant {
         if (msg.sender != OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroRecipient();
+        if (to == address(this)) revert SelfRecipient();
 
         uint256 amount = address(this).balance;
         if (amount == 0) revert NothingToSweep();
@@ -154,6 +162,8 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     }
 
     /// @notice Whether `leaf` with `proof` verifies against `MERKLE_ROOT`. Ignores the clock and claims.
+    /// @dev Exactly `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`, so it is true for `MERKLE_ROOT` with an
+    /// empty proof. `claim` refuses an empty proof, so that one input verifies here and cannot be claimed.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) external pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
