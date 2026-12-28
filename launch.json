@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH17",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH17 (symbol TLMD17, totalSupply 0) is Hour 17 of 24 in the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf ('Hour 17 — Subfactorial Growth: D2=1, D3=2, D4=9, D5=44'). It is a standalone, non-token, non-pausable, non-upgradeable time-locked Merkle claim vault deployed on Sepolia with zero constructor arguments; its constructor does not read block.timestamp and cannot revert on it. Constants: DROP_HOUR = 17, UNLOCK_AT = 1798711200 (2026-12-31T10:00:00Z), EXPIRES_AT = 1798797600 (2027-01-01T10:00:00Z, a 24-hour window), MERKLE_ROOT = 0xc710bac58e013c001d51305b21b1fec19d4e6add5d94c9a8ac680b9842e567b5. claim(index, leaf, proof) is open only while UNLOCK_AT <= block.timestamp < EXPIRES_AT, reverts AlreadyClaimed or InvalidProof (OpenZeppelin MerkleProof.verify against MERKLE_ROOT), records the claim in a packed bitmap with claimant and timestamp, and emits DropClaimed. No token is minted and no fee is charged. The only privileged function is sweepAfterExpiry(to), guarded by ReentrancyGuard, which lets the owner withdraw any optional native ETH only once block.timestamp >= EXPIRES_AT. The owner is the launch owner 0x293a101c65a367263141e0f354f1c6fcd190cef3, compiled into the source as a constant, so the factory never holds the role and the contract has no constructor arguments."
+}
